@@ -198,6 +198,56 @@ internal static partial class Program
             ExpectHistoryFailure(() => Static(typeof(HistoryStore), "UpdateDocument", snapshot, editor.ExportImage(), outsider, directory));
             Check(Hash(File.ReadAllBytes(outsider)) == before && !File.Exists(Path.ChangeExtension(outsider, ".snipflow")), "History update wrote outside the allowed directory or accepted a non-history filename.");
         });
+        Case("deleting the displayed screenshot clears the editor without reopening history", () => {
+            var removed = HistoryFixturePath(history);
+            var saved = Path.Combine(root, "saved-before-delete.png");
+            var editor = new EditorView();
+            editor.LoadImage(ImageTools.Solid(320, 240, Colors.LightBlue));
+            BeginHistoryText(editor, "Keep the separately saved annotation");
+            editor.CommitTextEdit();
+            ImageTools.SavePng(editor.ExportImage(), removed);
+            SaveHistoryDocument(editor, saved, removed);
+            var item = new HistoryItem(removed, "Capture", "", null);
+
+            Check((bool)Static(typeof(HistoryStore), "Delete", item, history)!, "Test screenshot was not deleted.");
+            var reset = false;
+            ApplyHistoryRemoval(editor, removed, item, () => reset = true);
+
+            Check(!editor.HasImage && Items(editor).Count == 0 && !editor.CanUndo, "The deleted screenshot is still in the editor.");
+            Check(reset, "The deleted screenshot is still linked to the editor's save paths.");
+            Check(!File.Exists(removed) && !File.Exists(Path.ChangeExtension(removed, ".snipflow")), "The history copy was not removed.");
+            OpenHistoryDocument(editor, saved);
+            CheckHistoryText(editor, "Keep the separately saved annotation", "Deleting history changed the standalone saved document.");
+        });
+        Case("removing a stale card also clears its displayed screenshot", () => {
+            var path = HistoryFixturePath(history);
+            var item = new HistoryItem(path, "Missing capture", "", null);
+            var editor = new EditorView();
+            editor.LoadImage(ImageTools.Solid(320, 240, Colors.White));
+            Check(!(bool)Static(typeof(HistoryStore), "Delete", item, history)!, "The stale history copy should already be absent.");
+            ApplyHistoryRemoval(editor, path, item, () => { });
+            Check(!editor.HasImage, "The screenshot remained displayed after its stale card was removed.");
+        });
+        Case("removing an unrelated screenshot or recording leaves the current editor intact", () => {
+            var editor = new EditorView();
+            editor.LoadImage(ImageTools.Solid(320, 240, Colors.White));
+            var displayed = HistoryFixturePath(history);
+            var other = new HistoryItem(HistoryFixturePath(history), "Other capture", "", null);
+            var recording = new HistoryItem(Path.ChangeExtension(displayed, ".mp4"), "Recording", "", null) { Kind = HistoryKind.Recording };
+            var revision = editor.Revision;
+
+            ApplyHistoryRemoval(editor, displayed, other, UnexpectedReset);
+            ApplyHistoryRemoval(editor, displayed, recording, UnexpectedReset);
+            Check(editor.HasImage && editor.Revision == revision, "Removing a different card changed the current document.");
+
+            static void UnexpectedReset() => throw new InvalidOperationException("Removing an unrelated card reset the current save paths.");
+        });
+    }
+
+    static void ApplyHistoryRemoval(EditorView editor, string displayedPath, HistoryItem removed, Action resetStorage)
+    {
+        // Before the fix, the removal had no effect on the editor.
+        typeof(MainWindow).GetMethod("ClearDeletedHistoryScreenshot", Any)?.Invoke(null, [editor, displayedPath, removed, resetStorage]);
     }
 
     static JsonObject RunHistoryOpenProbe(string imagePath, string output)

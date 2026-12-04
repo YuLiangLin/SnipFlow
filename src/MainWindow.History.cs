@@ -133,6 +133,7 @@ public partial class MainWindow
     {
         e.Handled = true;
         if (!CanChangeHistory || sender is not Control { Tag: HistoryItem item }) return;
+        if (IsCurrentHistoryScreenshot(documentHistoryPath, item) && (!PrepareToDiscard() || !CanChangeHistory)) return;
         busy = true;
         try
         {
@@ -141,6 +142,7 @@ public partial class MainWindow
                 ? await RecordingHistoryStore.DeleteAsync(item, historyLifetime.Token)
                 : await Task.Run(() => HistoryStore.Delete(item), historyLifetime.Token);
             if (isClosed) return;
+            ClearDeletedHistoryScreenshot(Editor, documentHistoryPath, item, () => ResetDocumentStorage());
             await RefreshHistoryAsync();
             SetStatus(item.IsRecording
                 ? deleted ? "已移除錄影紀錄，原影片保留。" : "這筆錄影紀錄已不存在。"
@@ -153,6 +155,17 @@ public partial class MainWindow
             busy = false;
             if (!isClosed) { RefreshDocumentState(); QueueAutoSave(); }
         }
+    }
+
+    static bool IsCurrentHistoryScreenshot(string? historyPath, HistoryItem item)
+        => !item.IsRecording && string.Equals(historyPath, item.Path, PlatformInfo.PathComparison);
+
+    static void ClearDeletedHistoryScreenshot(EditorView editor, string? historyPath, HistoryItem item, Action resetStorage)
+    {
+        if (!IsCurrentHistoryScreenshot(historyPath, item)) return;
+        // Drop the old save paths before clearing the editor raises Changed.
+        resetStorage();
+        editor.ClearDocument();
     }
 
     async void ClearHistoryClick(object? sender, RoutedEventArgs e)
