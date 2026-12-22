@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using SnipFlow.Editor;
 
 namespace SnipFlow.Services;
@@ -18,13 +19,16 @@ public static class HistoryStore
     static readonly object Gate = new();
     const int AutomaticPruneBatchSize = 2;
 
-    public static IReadOnlyList<HistoryItem> Load()
+    public static IReadOnlyList<HistoryItem> Load() => Load(SettingsStore.HistoryDirectory, logErrors: true);
+
+    internal static IReadOnlyList<HistoryItem> Load(string directory) => Load(directory, logErrors: false);
+
+    static IReadOnlyList<HistoryItem> Load(string directory, bool logErrors)
     {
         FileInfo[] files;
         lock (Gate)
         {
-            var directory = GetSafeDirectory(create: true);
-            files = GetHistoryFiles(directory).OrderByDescending(f => f.LastWriteTimeUtc).Take(200).ToArray();
+            files = GetHistoryFiles(GetSafeDirectory(directory, create: true)).OrderByDescending(f => f.LastWriteTimeUtc).Take(200).ToArray();
         }
         var items = new List<HistoryItem>();
         foreach (var file in files)
@@ -32,13 +36,33 @@ public static class HistoryStore
             try
             {
                 if ((file.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0) continue;
-                var thumb = ImageTools.LoadThumbnail(file.FullName, 240);
+                var thumb = LoadThumbnail(file.FullName);
                 items.Add(new(file.FullName, file.LastWriteTime.ToString("MM/dd  HH:mm:ss"), $"{Math.Max(1, file.Length / 1024):N0} KB · PNG", thumb)
                 { RecordedAtUtc = new DateTimeOffset(file.LastWriteTimeUtc, TimeSpan.Zero) });
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or InvalidDataException) { SettingsStore.Log(ex); }
+            catch (Exception ex) when (IsFileOperationError(ex) || ex is InvalidDataException)
+            {
+                if (logErrors) SettingsStore.Log(ex);
+                else System.Diagnostics.Trace.WriteLine(ex);
+            }
         }
         return items;
+    }
+
+    static Bitmap LoadThumbnail(string path)
+    {
+        var project = Path.ChangeExtension(path, ".snipflow");
+        try
+        {
+            if (ValidateSidecar(project) && EditorSessionStore.ReadProjectPreview(project) is { } preview)
+                return preview;
+        }
+        catch (Exception ex) when (IsFileOperationError(ex) || ex is InvalidDataException)
+        {
+            // A preview is optional. The existing history image remains usable.
+            System.Diagnostics.Trace.WriteLine(ex);
+        }
+        return ImageTools.LoadThumbnail(path, EditorSessionStore.PreviewSize);
     }
     public static string? Add(Bitmap image)
     {
@@ -155,11 +179,9 @@ public static class HistoryStore
             RejectNonFile(attributes);
             var project = Path.ChangeExtension(target, ".snipflow");
             ValidateSidecar(project);
-            var capturedAt = File.GetLastWriteTimeUtc(target);
-            EditorSessionStore.SaveProject(snapshot, project);
-            CaptureFileStore.Save(rendered, target);
-            // History order, age and retention refer to capture time rather than the latest edit.
-            File.SetLastWriteTimeUtc(target, capturedAt);
+            // Publish the editable document and its preview together. The capture PNG keeps
+            // its original pixels and capture time across all later automatic saves.
+            EditorSessionStore.SaveProject(snapshot, project, rendered);
         }
     }
 
@@ -260,5 +282,26 @@ public static class HistoryStore
             throw new InvalidDataException(I18n.T("影片不能以圖片方式開啟。"));
         return ImageTools.Load(Path.GetFullPath(path));
     }
+
+    internal static Bitmap ReadForCollage(string path)
+    {
+        var project = Path.ChangeExtension(path, ".snipflow");
+        try
+        {
+            if (ValidateSidecar(project))
+            {
+                var editor = new EditorView();
+                EditorSessionStore.RestoreProject(editor, project);
+                return editor.ExportImage();
+            }
+        }
+        catch (Exception ex) when (IsFileOperationError(ex) || ex is InvalidDataException or JsonException)
+        {
+            // A damaged companion can still be placed as the available PNG, as in earlier versions.
+            System.Diagnostics.Trace.WriteLine(ex);
+        }
+        return Read(path);
+    }
+
     public static void SavePng(Bitmap image, string path) => ImageTools.SavePng(image, path);
 }

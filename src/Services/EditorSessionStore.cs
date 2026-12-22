@@ -10,6 +10,9 @@ namespace SnipFlow.Services;
 internal static class EditorSessionStore
 {
     private const string SessionKind = "SnipFlow.UpdateSession";
+    private const string PreviewFileName = "preview.png";
+    internal const int PreviewSize = 240;
+    private const int MaxPreviewBytes = 256 * 1024;
     private const int SchemaVersion = 9;
     private const long MaxManifestBytes = 64 * 1024 * 1024;
     private const long MaxImageBytes = 512 * 1024 * 1024;
@@ -18,7 +21,7 @@ internal static class EditorSessionStore
     private const long MaxArchiveBytes = MaxProjectBytes + MaxCentralDirectoryBytes + 65_557;
     private const long MaxPixels = 200_000_000;
     private const int MaxAnnotations = 10_000;
-    private const int MaxProjectEntries = MaxAnnotations + 2;
+    private const int MaxProjectEntries = MaxAnnotations + 3;
     private const int MaxPoints = 1_000_000;
     private const double MaxCoordinate = 1_000_000;
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -45,6 +48,9 @@ internal static class EditorSessionStore
 
     // The caller owns the captured annotation clones. Bitmaps are thread-agile and can be encoded on a worker thread.
     internal static void SaveProject(EditorSessionSnapshot snapshot, string path)
+        => SaveProject(snapshot, path, renderedPreview: null);
+
+    internal static void SaveProject(EditorSessionSnapshot snapshot, string path, Bitmap? renderedPreview)
     {
         var destination = NormalizeProjectPath(path);
         var manifest = CreateManifest(snapshot);
@@ -77,6 +83,14 @@ internal static class EditorSessionStore
                         WriteProjectEntry(archive, name, MaxImageBytes,
                             output => ImageTools.SavePng(image, output), ref writtenBytes);
                     }
+                    if (renderedPreview is not null)
+                    {
+                        var preview = EncodePreview(renderedPreview);
+                        // A preview is optional when the document uses the remaining archive budget.
+                        if (preview.Length <= MaxPreviewBytes && preview.Length <= MaxProjectBytes - writtenBytes)
+                            WriteProjectEntry(archive, PreviewFileName, MaxPreviewBytes,
+                                output => output.Write(preview), ref writtenBytes);
+                    }
                 }
                 if (stream.Length > MaxArchiveBytes) throw InvalidCheckpoint();
                 stream.Flush(flushToDisk: true);
@@ -94,6 +108,32 @@ internal static class EditorSessionStore
         {
             if (temporaryCreated) TryDeleteOwnFile(temporary);
         }
+    }
+
+    private static byte[] EncodePreview(Bitmap rendered)
+    {
+        var bitmap = ImageTools.Fit(rendered, PreviewSize, PreviewSize);
+        try { return ImageTools.EncodePng(bitmap); }
+        finally { if (!ReferenceEquals(rendered, bitmap)) bitmap.Dispose(); }
+    }
+
+    internal static Bitmap? ReadProjectPreview(string path)
+    {
+        // A sidebar refresh may read the previous complete version while the next one is published.
+        using var source = OpenFile(NormalizeProjectPath(path), MaxArchiveBytes, FileShare.Read | FileShare.Delete);
+        var entryCount = ValidateZipDirectory(source);
+        using var archive = new ZipArchive(source, ZipArchiveMode.Read, leaveOpen: true);
+        if (archive.Entries.Count != entryCount) throw InvalidCheckpoint();
+        var previews = archive.Entries.Where(entry => entry.FullName == PreviewFileName).Take(2).ToArray();
+        if (previews.Length == 0) return null;
+        if (previews.Length != 1) throw InvalidCheckpoint();
+        long extractedBytes = 0;
+        using var png = new MemoryStream();
+        CopyEntry(previews[0], png, MaxPreviewBytes, ref extractedBytes);
+        png.Position = 0;
+        var (width, height) = ReadPngHeader(png);
+        if (width > PreviewSize || height > PreviewSize) throw InvalidCheckpoint();
+        return DecodePng(png, width, height);
     }
 
     private static void WriteProjectEntry(ZipArchive archive, string name, long maximumBytes,
@@ -120,12 +160,15 @@ internal static class EditorSessionStore
         long declaredBytes = 0;
         foreach (var entry in archive.Entries)
         {
-            if (!IsCheckpointFileName(entry.FullName) || !entries.TryAdd(entry.FullName, entry)
-                || entry.Length <= 0 || entry.Length > (entry.FullName == "manifest.json" ? MaxManifestBytes : MaxImageBytes))
+            var isPreview = entry.FullName == PreviewFileName;
+            var byteLimit = isPreview ? MaxPreviewBytes : entry.FullName == "manifest.json" ? MaxManifestBytes : MaxImageBytes;
+            if ((!isPreview && !IsCheckpointFileName(entry.FullName)) || !entries.TryAdd(entry.FullName, entry)
+                || entry.Length <= 0 || entry.Length > byteLimit)
                 throw InvalidCheckpoint();
             declaredBytes += entry.Length;
             if (declaredBytes > MaxProjectBytes) throw InvalidCheckpoint();
         }
+        entries.Remove(PreviewFileName);
         if (!entries.TryGetValue("manifest.json", out var manifestEntry)) throw InvalidCheckpoint();
         long extractedBytes = 0;
         SessionManifest manifest;
@@ -406,10 +449,10 @@ internal static class EditorSessionStore
     private static FileStream CreateNewFile(string path) => new(path, FileMode.CreateNew, FileAccess.Write,
         FileShare.None, 64 * 1024, FileOptions.WriteThrough);
 
-    private static FileStream OpenFile(string path, long maximumBytes)
+    private static FileStream OpenFile(string path, long maximumBytes, FileShare fileShare = FileShare.Read)
     {
         RejectReparsePoint(path);
-        var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var stream = new FileStream(path, FileMode.Open, FileAccess.Read, fileShare);
         if (stream.Length > 0 && stream.Length <= maximumBytes) return stream;
         stream.Dispose();
         throw InvalidCheckpoint();
@@ -491,6 +534,11 @@ internal static class EditorSessionStore
     {
         using var stream = OpenFile(path, MaxImageBytes);
         var (width, height) = ReadPngHeader(stream);
+        return DecodePng(stream, width, height);
+    }
+
+    private static Bitmap DecodePng(Stream stream, int width, int height)
+    {
         stream.Position = 0;
         // Decoded at 96 DPI so the PNG's pHYs density never changes document coordinates.
         var image = ImageTools.Decode(stream);
@@ -563,7 +611,7 @@ internal static class EditorSessionStore
     }
 
     // Bound the central directory before ZipArchive allocates an entry object for every record.
-    // This format needs neither ZIP64 nor split archives (at most 1 GiB and 10,002 entries).
+    // This format needs neither ZIP64 nor split archives.
     private static int ValidateZipDirectory(FileStream stream)
     {
         var tail = new byte[(int)Math.Min(stream.Length, 65_557)];
