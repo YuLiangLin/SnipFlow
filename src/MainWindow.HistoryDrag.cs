@@ -95,7 +95,7 @@ public partial class MainWindow
         historyDragInProgress = true;
         try
         {
-            Bitmap image = HistoryStore.Read(item.Path);
+            Bitmap image = HistoryStore.ReadForCollage(item.Path);
             Editor.ValidateImageInsertion(image);
             activeHistoryDrag = new(image, Guid.NewGuid().ToString("N"), documentGeneration, Editor.Revision);
             var data = new DataTransfer();

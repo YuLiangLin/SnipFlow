@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -86,23 +87,110 @@ internal static partial class Program
             var sourceB = ImageTools.Solid(320, 240, Colors.LightBlue);
             ImageTools.SavePng(sourceA, a); ImageTools.SavePng(sourceB, b);
             var capturedAt = new DateTime(2026, 11, 2, 1, 2, 3, DateTimeKind.Utc); File.SetLastWriteTimeUtc(a, capturedAt);
+            var rawHash = Hash(File.ReadAllBytes(a));
             var editor = new EditorView(); editor.LoadImage(sourceA);
             BeginHistoryText(editor, "Annotation for screenshot A"); editor.CommitTextEdit();
-            var expected = PixelHash(editor.ExportImage());
+            using var renderedA = editor.ExportImage();
+            var expected = PixelHash(renderedA);
             Check(expected != PixelHash(sourceA), "Fixture text did not change screenshot A pixels.");
-            SaveHistoryDocument(editor, outputA, a);
+            var capturedDocument = Call(editor, "CaptureSession")!;
+            Task.Run(() => SaveHistorySnapshot(capturedDocument, renderedA, outputA, a)).GetAwaiter().GetResult();
+            Check(Hash(File.ReadAllBytes(a)) == rawHash && File.GetLastWriteTimeUtc(a) == capturedAt,
+                "Autosave rewrote the original history PNG or changed its capture timestamp.");
             editor.LoadImage(sourceB); BeginHistoryText(editor, "Annotation for screenshot B"); editor.CommitTextEdit();
             SaveHistoryDocument(editor, outputB, b);
             OpenHistoryDocument(editor, a);
             Check(PixelHash(editor.ExportImage()) == expected,
                 "Reopening screenshot A after annotating B lost A's visible annotation (raw capture was loaded instead of its saved document).");
             CheckHistoryText(editor, "Annotation for screenshot A", "A's annotation is flattened, duplicated, or no longer editable.");
-            Check(PixelHash(HistoryStore.Read(a)) == expected && File.GetLastWriteTimeUtc(a) == capturedAt, "History thumbnail source did not update or capture ordering changed after editing.");
+            var card = LoadHistoryCard(a);
+            using var preview = card.Thumbnail ?? throw new InvalidOperationException("Saved history screenshot has no thumbnail.");
+            Check(card.RecordedAtUtc.UtcDateTime == capturedAt, "History card lost its original capture time.");
+            Check(preview.PixelSize.Width <= 240 && preview.PixelSize.Height <= 240, "History preview is not a bounded thumbnail.");
+            using var expectedPreview = ImageTools.Scale(renderedA, preview.PixelSize);
+            Check(PixelHash(preview) == PixelHash(expectedPreview), "History thumbnail did not show the saved annotation.");
+            using var collageImage = (Bitmap)Static(typeof(HistoryStore), "ReadForCollage", a)!;
+            Check(collageImage.PixelSize == renderedA.PixelSize && PixelHash(collageImage) == expected,
+                "Dragging saved history into a collage did not retain full-size annotated pixels.");
+            using var exported = ImageTools.Load(outputA);
+            Check(PixelHash(exported) == expected, "Independent PNG export lost its annotation.");
+            var independent = new EditorView(); OpenHistoryDocument(independent, outputA);
+            CheckHistoryText(independent, "Annotation for screenshot A", "Independent export lost its editable companion.");
             var fresh = new EditorView(); OpenHistoryDocument(fresh, b);
             CheckHistoryText(fresh, "Annotation for screenshot B", "Reopening B confused the two documents.");
             var probe = RunHistoryOpenProbe(a, Path.Combine(root, "restart-probe"));
             Check((int)probe["processId"]! != Environment.ProcessId && (bool)probe["lazyCurrentBefore"]! == false && (bool)probe["lazyCurrentAfter"]! == false, "Restart probe reused current process or loaded live settings.");
             Check((string)probe["pixelHash"]! == expected && probe["texts"]!.AsArray().Count == 1 && (string)probe["texts"]![0]! == "Annotation for screenshot A", "Fresh process lost annotation text or pixels.");
+        });
+        Case("history thumbnails fall back to the PNG for a legacy companion or an unreadable preview", () => {
+            var directory = Path.Combine(root, "thumbnail-fallback");
+            Directory.CreateDirectory(directory);
+            var source = ImageTools.Solid(320, 240, Colors.White);
+            var editor = new EditorView();
+            editor.LoadImage(source);
+            BeginHistoryText(editor, "Editable in history");
+            editor.CommitTextEdit();
+
+            var legacy = HistoryFixturePath(directory);
+            SaveHistoryDocument(editor, legacy, null);
+            using (var archive = ZipFile.OpenRead(Path.ChangeExtension(legacy, ".snipflow")))
+                Check(archive.GetEntry("preview.png") is null, "An ordinary project unexpectedly included a history preview.");
+            var reopened = new EditorView();
+            OpenHistoryDocument(reopened, legacy);
+            CheckHistoryText(reopened, "Editable in history", "History could not reopen the legacy companion.");
+            CheckFallbackThumbnail(legacy);
+
+            var modern = HistoryFixturePath(directory);
+            ImageTools.SavePng(source, modern);
+            SaveHistoryDocument(editor, Path.Combine(root, "thumbnail-fallback-export.png"), modern);
+            using (var archive = ZipFile.Open(Path.ChangeExtension(modern, ".snipflow"), ZipArchiveMode.Update))
+            {
+                var preview = archive.GetEntry("preview.png") ?? throw new InvalidOperationException("History project has no preview entry to corrupt.");
+                preview.Delete();
+                using var stream = archive.CreateEntry("preview.png").Open();
+                stream.Write("unreadable thumbnail"u8);
+            }
+            CheckFallbackThumbnail(modern);
+            OpenHistoryDocument(reopened, modern);
+            CheckHistoryText(reopened, "Editable in history", "The corrupt preview prevented reopening the saved annotations.");
+
+            static void CheckFallbackThumbnail(string path)
+            {
+                using var expected = ImageTools.LoadThumbnail(path, 240);
+                using var actual = LoadHistoryCard(path).Thumbnail
+                    ?? throw new InvalidOperationException("History card lost its PNG fallback.");
+                Check(actual.PixelSize == expected.PixelSize && PixelHash(actual) == PixelHash(expected),
+                    "History card did not fall back to its stored PNG thumbnail.");
+            }
+        });
+        Case("failed history companion publication leaves the original capture and independent autosave intact", () => {
+            var directory = Path.Combine(root, "blocked-history-companion");
+            Directory.CreateDirectory(directory);
+            var path = HistoryFixturePath(directory);
+            var output = Path.Combine(root, "blocked-history-export.png");
+            var companion = Path.ChangeExtension(path, ".snipflow");
+            var source = ImageTools.Solid(320, 240, Colors.White);
+            ImageTools.SavePng(source, path);
+            var capturedAt = new DateTime(2026, 11, 2, 1, 2, 3, DateTimeKind.Utc);
+            File.SetLastWriteTimeUtc(path, capturedAt);
+            var rawHash = Hash(File.ReadAllBytes(path));
+            Directory.CreateDirectory(companion);
+
+            var editor = new EditorView();
+            editor.LoadImage(source);
+            BeginHistoryText(editor, "Saved despite blocked history");
+            editor.CommitTextEdit();
+            var expected = PixelHash(editor.ExportImage());
+            ExpectHistoryFailure(() => SaveHistoryDocument(editor, output, path));
+            Check(Hash(File.ReadAllBytes(path)) == rawHash && File.GetLastWriteTimeUtc(path) == capturedAt,
+                "A failed history write changed the original capture.");
+            Check(Directory.Exists(companion) && Directory.EnumerateFileSystemEntries(directory).Count() == 2,
+                "A failed history write touched the blocking directory or left temporary files.");
+            using var exported = ImageTools.Load(output);
+            Check(PixelHash(exported) == expected, "History publication failure lost the standalone PNG save.");
+            var reopened = new EditorView();
+            OpenHistoryDocument(reopened, output);
+            CheckHistoryText(reopened, "Saved despite blocked history", "History publication failure lost the standalone editable project.");
         });
         Case("single screenshot autosave without history writes an editable project and plain legacy PNG still opens", () => {
             var path = Path.Combine(root, "no-history.png");
@@ -198,6 +286,62 @@ internal static partial class Program
             ExpectHistoryFailure(() => Static(typeof(HistoryStore), "UpdateDocument", snapshot, editor.ExportImage(), outsider, directory));
             Check(Hash(File.ReadAllBytes(outsider)) == before && !File.Exists(Path.ChangeExtension(outsider, ".snipflow")), "History update wrote outside the allowed directory or accepted a non-history filename.");
         });
+        Case("deleting the displayed screenshot clears the editor without reopening history", () => {
+            var removed = HistoryFixturePath(history);
+            var saved = Path.Combine(root, "saved-before-delete.png");
+            var editor = new EditorView();
+            editor.LoadImage(ImageTools.Solid(320, 240, Colors.LightBlue));
+            BeginHistoryText(editor, "Keep the separately saved annotation");
+            editor.CommitTextEdit();
+            ImageTools.SavePng(editor.ExportImage(), removed);
+            SaveHistoryDocument(editor, saved, removed);
+            var item = new HistoryItem(removed, "Capture", "", null);
+
+            Check((bool)Static(typeof(HistoryStore), "Delete", item, history)!, "Test screenshot was not deleted.");
+            var reset = false;
+            ApplyHistoryRemoval(editor, removed, item, () => reset = true);
+
+            Check(!editor.HasImage && Items(editor).Count == 0 && !editor.CanUndo, "The deleted screenshot is still in the editor.");
+            Check(reset, "The deleted screenshot is still linked to the editor's save paths.");
+            Check(!File.Exists(removed) && !File.Exists(Path.ChangeExtension(removed, ".snipflow")), "The history copy was not removed.");
+            OpenHistoryDocument(editor, saved);
+            CheckHistoryText(editor, "Keep the separately saved annotation", "Deleting history changed the standalone saved document.");
+        });
+        Case("removing a stale card also clears its displayed screenshot", () => {
+            var path = HistoryFixturePath(history);
+            var item = new HistoryItem(path, "Missing capture", "", null);
+            var editor = new EditorView();
+            editor.LoadImage(ImageTools.Solid(320, 240, Colors.White));
+            Check(!(bool)Static(typeof(HistoryStore), "Delete", item, history)!, "The stale history copy should already be absent.");
+            ApplyHistoryRemoval(editor, path, item, () => { });
+            Check(!editor.HasImage, "The screenshot remained displayed after its stale card was removed.");
+        });
+        Case("removing an unrelated screenshot or recording leaves the current editor intact", () => {
+            var editor = new EditorView();
+            editor.LoadImage(ImageTools.Solid(320, 240, Colors.White));
+            var displayed = HistoryFixturePath(history);
+            var other = new HistoryItem(HistoryFixturePath(history), "Other capture", "", null);
+            var recording = new HistoryItem(Path.ChangeExtension(displayed, ".mp4"), "Recording", "", null) { Kind = HistoryKind.Recording };
+            var revision = editor.Revision;
+
+            ApplyHistoryRemoval(editor, displayed, other, UnexpectedReset);
+            ApplyHistoryRemoval(editor, displayed, recording, UnexpectedReset);
+            Check(editor.HasImage && editor.Revision == revision, "Removing a different card changed the current document.");
+
+            static void UnexpectedReset() => throw new InvalidOperationException("Removing an unrelated card reset the current save paths.");
+        });
+    }
+
+    static HistoryItem LoadHistoryCard(string path)
+    {
+        var cards = (IReadOnlyList<HistoryItem>)Static(typeof(HistoryStore), "Load", Path.GetDirectoryName(path)!)!;
+        return cards.Single(item => item.Path == path);
+    }
+
+    static void ApplyHistoryRemoval(EditorView editor, string displayedPath, HistoryItem removed, Action resetStorage)
+    {
+        // Before the fix, the removal had no effect on the editor.
+        typeof(MainWindow).GetMethod("ClearDeletedHistoryScreenshot", Any)?.Invoke(null, [editor, displayedPath, removed, resetStorage]);
     }
 
     static JsonObject RunHistoryOpenProbe(string imagePath, string output)
